@@ -5396,7 +5396,7 @@ async fn pump_one_way(
     };
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
-    let mut write_timer = Box::pin(tokio::time::sleep(WRITE_TIMEOUT));
+    let mut write_timer = std::pin::pin!(tokio::time::sleep(WRITE_TIMEOUT));
     let mut exit_reason = RelayPipeStopReason::NormalClose;
 
     loop {
