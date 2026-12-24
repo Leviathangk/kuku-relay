@@ -2609,13 +2609,17 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
     let hb_cfg = contrib.clone();
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let mut prev_rx = hb_state.rx_bytes_total.load(Ordering::Relaxed);
         let mut prev_tx = hb_state.tx_bytes_total.load(Ordering::Relaxed);
         let mut prev_tick = Instant::now();
         let mut iv = tokio::time::interval(Duration::from_secs(5));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             iv.tick().await;
             let dt = prev_tick.elapsed().as_secs_f64().max(0.5);
@@ -2653,17 +2657,25 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "local_auto_update_locked_off": hb_state.local_auto_update_locked_off,
                 "last_update_status": hb_state.last_update_status_string(),
             });
-            if let Ok(resp) = client
-                .post(&hb_cfg.heartbeat_url)
-                .bearer_auth(&hb_cfg.heartbeat_token)
-                .json(&body)
-                .send()
-                .await
-                && resp.status().is_success()
-            {
-                hb_state.mark_pending_update_healthy();
-                if let Ok(ack) = resp.json::<ContributedHeartbeatAck>().await {
-                    apply_contributed_heartbeat_ack(&hb_state, ack);
+            for attempt in 0..2 {
+                let mut req = client
+                    .post(&hb_cfg.heartbeat_url)
+                    .bearer_auth(&hb_cfg.heartbeat_token)
+                    .json(&body);
+                if attempt == 1 {
+                    req = req.header(reqwest::header::CONNECTION, "close");
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                {
+                    hb_state.mark_pending_update_healthy();
+                    if let Ok(ack) = resp.json::<ContributedHeartbeatAck>().await {
+                        apply_contributed_heartbeat_ack(&hb_state, ack);
+                    }
+                    break;
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
@@ -2671,7 +2683,10 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
 
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let mut iv = tokio::time::interval(Duration::from_secs(15));
