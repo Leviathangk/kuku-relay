@@ -74,8 +74,6 @@ const CONTROLLER_HOST_JOIN_TIMEOUT_MS: u64 = 7_500;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const IP_AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const IP_AUTH_FAIL_LIMIT: u32 = 12;
-#[cfg(not(target_os = "linux"))]
-const SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const DIAG_MAX_BYTES: usize = 32 * 1024 * 1024;
 const CONTRIB_DIAG_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -87,13 +85,12 @@ pub fn split_substream_sid(clean_sid: &str) -> (&str, Option<&str>) {
     if clean_sid.starts_with("__") || clean_sid.ends_with("__") {
         return (clean_sid, None);
     }
-    if let Some((base, tag)) = clean_sid.split_once("__")
+    if let Some((base, tag)) = clean_sid.rsplit_once("__")
         && !base.is_empty()
         && !base.ends_with('_')
         && !tag.is_empty()
         && tag.len() <= 32
         && !tag.starts_with('_')
-        && !tag.contains("__")
         && tag
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -263,6 +260,8 @@ pub struct SessionMeterEntry {
     pub last_reported_total: AtomicU64,
     pub granted_limit_bytes: AtomicU64,
     pub quota_exhausted: AtomicBool,
+    pub renewal_requested: AtomicBool,
+    renewal_tx: Option<mpsc::UnboundedSender<String>>,
     pub slice_seq: AtomicU32,
     pub active_pipes: AtomicU32,
     pub started_at_ms: u64,
@@ -272,6 +271,14 @@ pub struct SessionMeterEntry {
 
 impl SessionMeterEntry {
     pub fn new(base_sid: String, initial_grant: u64) -> Self {
+        Self::new_with_renewal(base_sid, initial_grant, None)
+    }
+
+    pub(crate) fn new_with_renewal(
+        base_sid: String,
+        initial_grant: u64,
+        renewal_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Self {
         Self {
             base_sid,
             ctrl_to_host_bytes: AtomicU64::new(0),
@@ -280,11 +287,25 @@ impl SessionMeterEntry {
             last_reported_total: AtomicU64::new(0),
             granted_limit_bytes: AtomicU64::new(initial_grant),
             quota_exhausted: AtomicBool::new(false),
+            renewal_requested: AtomicBool::new(false),
+            renewal_tx,
             slice_seq: AtomicU32::new(0),
             active_pipes: AtomicU32::new(0),
             started_at_ms: now_epoch_ms(),
             report_lock: AsyncMutex::new(()),
             session_rate_limiter: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub fn apply_granted_limit(&self, new_limit: u64) {
+        if new_limit == 0 {
+            return;
+        }
+        let prev_cap = self.granted_limit_bytes.load(Ordering::Relaxed);
+        if new_limit > prev_cap {
+            self.granted_limit_bytes.store(new_limit, Ordering::Relaxed);
+            self.renewal_requested.store(false, Ordering::Relaxed);
         }
     }
 
@@ -327,21 +348,35 @@ impl SessionMeterEntry {
             return false;
         }
         let lim = self.granted_limit_bytes.load(Ordering::Relaxed);
-        if lim > 0 {
+        let new_total = if lim > 0 {
             let prev = self.reserved_bytes.fetch_add(add_bytes, Ordering::Relaxed);
-            if prev.saturating_add(add_bytes) > lim {
+            let nt = prev.saturating_add(add_bytes);
+            if nt > lim {
                 self.reserved_bytes.fetch_sub(add_bytes, Ordering::Relaxed);
                 return false;
             }
+            nt
         } else {
-            self.reserved_bytes.fetch_add(add_bytes, Ordering::Relaxed);
-        }
+            self.reserved_bytes
+                .fetch_add(add_bytes, Ordering::Relaxed)
+                .saturating_add(add_bytes)
+        };
         if is_ctrl_to_host {
             self.ctrl_to_host_bytes
                 .fetch_add(add_bytes, Ordering::Relaxed);
         } else {
             self.host_to_ctrl_bytes
                 .fetch_add(add_bytes, Ordering::Relaxed);
+        }
+        if lim > 0 {
+            let watermark = (lim / 4).saturating_mul(3);
+            if watermark > 0
+                && new_total >= watermark
+                && !self.renewal_requested.swap(true, Ordering::Relaxed)
+                && let Some(ref tx) = self.renewal_tx
+            {
+                let _ = tx.send(self.base_sid.clone());
+            }
         }
         true
     }
@@ -604,17 +639,22 @@ pub struct RelayState {
     pub started_at: Instant,
     session_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingSession>>>>,
     stream_shards: Vec<AsyncMutex<HashMap<String, VecDeque<PendingStreamPipe>>>>,
-    pub(crate) http_tunnel_shards:
-        Vec<AsyncMutex<HashMap<String, Arc<http_relay::HttpRelayTunnelHub>>>>,
+    pub(crate) http_tunnel_shards: Vec<RwLock<HashMap<String, Arc<http_relay::HttpRelayTunnelHub>>>>,
     substream_cancel_shards: Vec<RwLock<HashMap<String, PrimarySubstreamGroup>>>,
     udp_shards: Vec<RwLock<HashMap<u64, UdpSessionPair>>>,
     peer_shards: Vec<AsyncMutex<HashMap<String, PeerSummary>>>,
+    peer_code_index: RwLock<HashMap<String, String>>,
+    room_id_index: RwLock<HashMap<String, String>>,
     signal_shards: Vec<RwLock<HashMap<String, LiveSignalHost>>>,
     punch_waiter_shards: Vec<std::sync::Mutex<HashMap<String, PendingPunchWaiter>>>,
     next_signal_conn_id: AtomicU64,
     ip_auth_shards: Vec<AsyncMutex<HashMap<String, (u32, Instant)>>>,
     jti_shards: Vec<AsyncMutex<HashMap<String, u64>>>,
     meter_shards: Vec<RwLock<HashMap<String, Arc<SessionMeterEntry>>>>,
+    renewal_tx: mpsc::UnboundedSender<String>,
+    renewal_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    http_client: reqwest::Client,
+    cached_http_caps_header: RwLock<Option<(bool, u16, u32, HeaderValue)>>,
     tls_acceptor: RwLock<Option<tokio_rustls::TlsAcceptor>>,
     pub(crate) active_udp_port: std::sync::atomic::AtomicU16,
 }
@@ -882,8 +922,17 @@ impl RelayState {
             .map(|_| AsyncMutex::new(HashMap::new()))
             .collect();
         let http_tunnel_shards = (0..SESSION_SHARDS)
-            .map(|_| AsyncMutex::new(HashMap::new()))
+            .map(|_| RwLock::new(HashMap::new()))
             .collect();
+        let (renewal_tx, renewal_rx) = mpsc::unbounded_channel();
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(16)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let substream_cancel_shards = (0..SESSION_SHARDS)
             .map(|_| RwLock::new(HashMap::new()))
             .collect();
@@ -956,12 +1005,18 @@ impl RelayState {
             substream_cancel_shards,
             udp_shards,
             peer_shards,
+            peer_code_index: RwLock::new(HashMap::new()),
+            room_id_index: RwLock::new(HashMap::new()),
             signal_shards,
             punch_waiter_shards,
             next_signal_conn_id: AtomicU64::new(1),
             ip_auth_shards,
             jti_shards,
             meter_shards,
+            renewal_tx,
+            renewal_rx: std::sync::Mutex::new(Some(renewal_rx)),
+            http_client,
+            cached_http_caps_header: RwLock::new(None),
             tls_acceptor: RwLock::new(None),
             active_udp_port: std::sync::atomic::AtomicU16::new(0),
         });
@@ -1355,10 +1410,42 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                     });
                 }
             }
+            let mut evicted_codes: Vec<String> = Vec::new();
+            let mut evicted_rooms: Vec<String> = Vec::new();
             for shard in &state.peer_shards {
                 let mut g = shard.lock().await;
                 if !g.is_empty() {
-                    g.retain(|_, p| now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS);
+                    g.retain(|_, p| {
+                        let keep = now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS;
+                        if !keep {
+                            let code_norm = normalize_peer_code(&p.peer_code);
+                            if !code_norm.is_empty() {
+                                evicted_codes.push(code_norm);
+                            }
+                            if !p.room_id.is_empty() {
+                                evicted_rooms.push(p.room_id.to_ascii_lowercase());
+                                let r_norm = normalize_peer_code(&p.room_id);
+                                if !r_norm.is_empty() {
+                                    evicted_rooms.push(r_norm);
+                                }
+                            }
+                        }
+                        keep
+                    });
+                }
+            }
+            if !evicted_codes.is_empty()
+                && let Ok(mut idx) = state.peer_code_index.write()
+            {
+                for k in evicted_codes {
+                    idx.remove(&k);
+                }
+            }
+            if !evicted_rooms.is_empty()
+                && let Ok(mut idx) = state.room_id_index.write()
+            {
+                for k in evicted_rooms {
+                    idx.remove(&k);
                 }
             }
             for shard in &state.punch_waiter_shards {
@@ -1418,10 +1505,10 @@ pub fn bind_tuned_tcp_listener_sync(addr: SocketAddr) -> std::io::Result<std::ne
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_tcp_nodelay(true);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-        let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+        let _ = sock.set_send_buffer_size(512 * 1024);
+        let _ = sock.set_recv_buffer_size(512 * 1024);
     }
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
@@ -1442,16 +1529,17 @@ pub fn bind_tuned_addr_str_sync(bind_addr: &str) -> std::io::Result<std::net::Tc
     Ok(std_listener)
 }
 
-/// Applies `TCP_NODELAY` and `15s` keepalive on every accepted TCP stream while preserving
-/// Linux kernel TCP buffer autotuning (`tcp_wmem`/`tcp_rmem`) to prevent 3M–5M bufferbloat.
+/// Applies `TCP_NODELAY`, DSCP AF41, and `15s` keepalive on every accepted TCP stream while
+/// preserving OS TCP buffer autotuning to prevent narrowband bufferbloat.
 pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&*stream);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        let _ = sock_ref.set_send_buffer_size(SOCKET_BUF_BYTES.min(2 * 1024 * 1024));
-        let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF_BYTES.min(2 * 1024 * 1024));
+        let _ = sock_ref.set_send_buffer_size(512 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(512 * 1024);
     }
+    let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency carrier/WMM routing
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -1467,12 +1555,53 @@ pub fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<tokio::ne
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    if bind_addr.port() > 0 {
+        let _ = sock.set_reuse_port(true);
+    }
+    if bind_addr.is_ipv4() {
+        let _ = sock.set_tos_v4(0x88);
+    }
     let _ = sock.set_send_buffer_size(16 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     let std_udp: std::net::UdpSocket = sock.into();
     tokio::net::UdpSocket::from_std(std_udp)
+}
+
+/// Spawns `2..=8` `SO_REUSEPORT` `KRP-UDP` worker loops on Unix (falling back to 1 when unsupported
+/// or binding an ephemeral port `0`).
+pub fn spawn_udp_relay_workers(
+    bind_addr: SocketAddr,
+    state: Arc<RelayState>,
+    stop_rx: watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    #[cfg(unix)]
+    let worker_count: usize = if bind_addr.port() > 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+    } else {
+        1
+    };
+    #[cfg(not(unix))]
+    let worker_count: usize = 1;
+    let mut handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        match bind_tuned_udp_socket(bind_addr) {
+            Ok(udp_sock) => {
+                handles.push(spawn_udp_relay(
+                    udp_sock,
+                    Arc::clone(&state),
+                    stop_rx.clone(),
+                ));
+            }
+            Err(_) if idx > 0 => break,
+            Err(_) => break,
+        }
+    }
+    handles
 }
 
 pub fn derive_udp_sid(session_id: &str) -> u64 {
@@ -1697,8 +1826,13 @@ pub fn spawn_udp_relay(
                     .saturating_mul(2)
                     .max(64 * 1024);
                 let cur_sec = state.started_at.elapsed().as_secs();
-                if pair.udp_window_sec.load(Ordering::Relaxed) != cur_sec {
-                    pair.udp_window_sec.store(cur_sec, Ordering::Relaxed);
+                let prev_sec = pair.udp_window_sec.load(Ordering::Relaxed);
+                if prev_sec != cur_sec
+                    && pair
+                        .udp_window_sec
+                        .compare_exchange(prev_sec, cur_sec, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
                     pair.udp_window_bytes.store(0, Ordering::Relaxed);
                 }
                 if pair
@@ -2089,15 +2223,17 @@ impl RelayState {
             }
             return Arc::clone(existing);
         }
-        let entry = Arc::new(SessionMeterEntry::new(base_sid.to_owned(), initial_grant));
+        let entry = Arc::new(SessionMeterEntry::new_with_renewal(
+            base_sid.to_owned(),
+            initial_grant,
+            Some(self.renewal_tx.clone()),
+        ));
         if let Ok(mut wg) = self.meter_shards[sidx].write() {
             let e = wg
                 .entry(base_sid.to_owned())
                 .or_insert_with(|| Arc::clone(&entry));
             if initial_grant > 0 {
-                let _ = e
-                    .granted_limit_bytes
-                    .fetch_max(initial_grant, Ordering::Relaxed);
+                e.apply_granted_limit(initial_grant);
             }
             return Arc::clone(e);
         }
@@ -2353,7 +2489,7 @@ async fn post_contributed_usage_slice(
     let h2c = meter.host_to_ctrl_bytes.load(Ordering::Relaxed);
     let total = c2h.saturating_add(h2c);
     let prev = meter.last_reported_total.load(Ordering::Relaxed);
-    if !session_closed && total <= prev {
+    if !session_closed && total <= prev && !meter.renewal_requested.load(Ordering::Relaxed) {
         return;
     }
     let seq = meter
@@ -2384,9 +2520,7 @@ async fn post_contributed_usage_slice(
                     .fetch_max(total, Ordering::Relaxed);
                 if let Ok(ack) = resp.json::<ContributedSliceAck>().await {
                     if ack.granted_limit_bytes > 0 {
-                        meter
-                            .granted_limit_bytes
-                            .store(ack.granted_limit_bytes, Ordering::Relaxed);
+                        meter.apply_granted_limit(ack.granted_limit_bytes);
                     }
                     meter
                         .quota_exhausted
@@ -2607,14 +2741,9 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
     };
     let hb_state = Arc::clone(&state);
     let hb_cfg = contrib.clone();
+    let hb_client = state.http_client.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(10))
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = hb_client;
         let mut prev_rx = hb_state.rx_bytes_total.load(Ordering::Relaxed);
         let mut prev_tx = hb_state.tx_bytes_total.load(Ordering::Relaxed);
         let mut prev_tick = Instant::now();
@@ -2681,30 +2810,60 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
         }
     });
 
+    let renewal_rx_opt = state
+        .renewal_rx
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(10))
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = state.http_client.clone();
+        let mut renewal_rx = renewal_rx_opt;
         let mut iv = tokio::time::interval(Duration::from_secs(15));
         iv.tick().await;
         loop {
-            iv.tick().await;
-            let mut active_meters: Vec<Arc<SessionMeterEntry>> = Vec::new();
-            for shard in &state.meter_shards {
-                if let Ok(rg) = shard.read() {
-                    for m in rg.values() {
-                        if m.total_bytes() > m.last_reported_total.load(Ordering::Relaxed) {
-                            active_meters.push(Arc::clone(m));
+            tokio::select! {
+                _ = iv.tick() => {
+                    let mut active_meters: Vec<Arc<SessionMeterEntry>> = Vec::new();
+                    for shard in &state.meter_shards {
+                        if let Ok(rg) = shard.read() {
+                            for m in rg.values() {
+                                if m.total_bytes() > m.last_reported_total.load(Ordering::Relaxed)
+                                    || m.renewal_requested.load(Ordering::Relaxed)
+                                {
+                                    active_meters.push(Arc::clone(m));
+                                }
+                            }
                         }
                     }
+                    futures_util::stream::iter(active_meters)
+                        .for_each_concurrent(16, |meter| {
+                            let c = client.clone();
+                            let cfg = contrib.clone();
+                            async move {
+                                post_contributed_usage_slice(&c, &cfg, &meter, false).await;
+                            }
+                        })
+                        .await;
                 }
-            }
-            for meter in active_meters {
-                post_contributed_usage_slice(&client, &contrib, &meter, false).await;
+                maybe_sid = async {
+                    match renewal_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<String>>().await,
+                    }
+                }, if renewal_rx.is_some() => {
+                    let Some(sid) = maybe_sid else {
+                        renewal_rx = None;
+                        continue;
+                    };
+                    let sidx = hash_shard(&sid, SESSION_SHARDS);
+                    let meter_opt = state.meter_shards[sidx]
+                        .read()
+                        .ok()
+                        .and_then(|rg| rg.get(&sid).cloned());
+                    if let Some(meter) = meter_opt {
+                        post_contributed_usage_slice(&client, &contrib, &meter, false).await;
+                    }
+                }
             }
         }
     });
@@ -2805,7 +2964,7 @@ async fn serve_dual_mode_tcp_conn(
     tls_opt: Option<tokio_rustls::TlsAcceptor>,
     app: Router,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
     use tower_service::Service;
 
@@ -2816,26 +2975,39 @@ async fn serve_dual_mode_tcp_conn(
             async move { router.call(req.map(Body::new)).await }
         });
 
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10));
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(10));
+
     if let Some(acceptor) = tls_opt {
         let mut first_byte = [0u8; 1];
-        let is_tls_client_hello = matches!(
-            tokio::time::timeout(Duration::from_secs(5), tcp_stream.peek(&mut first_byte)).await,
-            Ok(Ok(1)) if first_byte[0] == 0x16
-        );
-        if is_tls_client_hello {
+        let n = match tokio::time::timeout(Duration::from_secs(5), tcp_stream.peek(&mut first_byte))
+            .await
+        {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return,
+        };
+        if n == 1 && first_byte[0] == 0x16 {
             let Ok(Ok(tls_stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)).await
             else {
                 return;
             };
-            let _ = AutoConnBuilder::new(TokioExecutor::new())
+            let _ = builder
                 .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
                 .await;
             return;
         }
     }
 
-    let _ = AutoConnBuilder::new(TokioExecutor::new())
+    let _ = builder
         .serve_connection_with_upgrades(TokioIo::new(tcp_stream), svc)
         .await;
 }
@@ -3088,8 +3260,26 @@ pub(crate) fn capabilities_json_with_tls_and_cap(
     obj
 }
 
-pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> serde_json::Value {
-    capabilities_json_with_tls_and_cap(tls_enabled, udp_port, 0)
+impl RelayState {
+    pub(crate) fn cached_caps_header(&self) -> Option<HeaderValue> {
+        let tls_enabled = self.is_tls_enabled();
+        let udp_port = self.active_udp_port.load(Ordering::Relaxed);
+        let cap_kbps = self.max_session_kbps;
+        if let Ok(rg) = self.cached_http_caps_header.read()
+            && let Some((t, p, k, ref hv)) = *rg
+            && t == tls_enabled
+            && p == udp_port
+            && k == cap_kbps
+        {
+            return Some(hv.clone());
+        }
+        let s = capabilities_json_with_tls_and_cap(tls_enabled, udp_port, cap_kbps).to_string();
+        let hv = HeaderValue::from_str(&s).ok()?;
+        if let Ok(mut wg) = self.cached_http_caps_header.write() {
+            *wg = Some((tls_enabled, udp_port, cap_kbps, hv.clone()));
+        }
+        Some(hv)
+    }
 }
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
@@ -3494,8 +3684,31 @@ async fn upsert_self_hosted_peer(
         last_seen_ms: now,
         ext: ext_bag,
     };
+    let inserted_room = summary.room_id.clone();
     if peers.len() < 8192 || peers.contains_key(&clean_device) {
-        peers.insert(clean_device, summary);
+        peers.insert(clean_device.clone(), summary);
+        drop(peers);
+        let code_norm = normalize_peer_code(&peer_code);
+        if !code_norm.is_empty()
+            && let Ok(mut idx) = state.peer_code_index.write()
+        {
+            if idx.len() >= 65_536 && !idx.contains_key(&code_norm) {
+                idx.clear();
+            }
+            idx.insert(code_norm, clean_device.clone());
+        }
+        if !inserted_room.is_empty()
+            && let Ok(mut idx) = state.room_id_index.write()
+        {
+            if idx.len() >= 65_536 {
+                idx.clear();
+            }
+            idx.insert(inserted_room.to_ascii_lowercase(), clean_device.clone());
+            let r_norm = normalize_peer_code(&inserted_room);
+            if !r_norm.is_empty() {
+                idx.insert(r_norm, clean_device);
+            }
+        }
     }
     Ok(peer_code)
 }
@@ -3620,6 +3833,41 @@ async fn find_online_peer_by_target(state: &RelayState, raw_target: &str) -> Opt
         }
     }
     let norm = normalize_peer_code(trimmed);
+    // O(1) secondary index lookup by normalized `peer_code` or `room_id`.
+    if !norm.is_empty()
+        && let Some(dev_id) = state
+            .peer_code_index
+            .read()
+            .ok()
+            .and_then(|idx| idx.get(&norm).cloned())
+    {
+        let shard = &state.peer_shards[hash_shard(&dev_id, PEER_SHARDS)];
+        let peers = shard.lock().await;
+        if let Some(p) = peers.get(&dev_id)
+            && now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS
+            && normalize_peer_code(&p.peer_code) == norm
+        {
+            return Some(p.clone());
+        }
+    }
+    let room_lower = trimmed.to_ascii_lowercase();
+    let indexed_room_dev = state.room_id_index.read().ok().and_then(|idx| {
+        idx.get(&room_lower)
+            .cloned()
+            .or_else(|| (!norm.is_empty()).then(|| idx.get(&norm).cloned()).flatten())
+    });
+    if let Some(dev_id) = indexed_room_dev {
+        let shard = &state.peer_shards[hash_shard(&dev_id, PEER_SHARDS)];
+        let peers = shard.lock().await;
+        if let Some(p) = peers.get(&dev_id)
+            && now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS
+            && !p.room_id.is_empty()
+            && (p.room_id.eq_ignore_ascii_case(trimmed)
+                || (!norm.is_empty() && normalize_peer_code(&p.room_id) == norm))
+        {
+            return Some(p.clone());
+        }
+    }
     let mut best: Option<PeerSummary> = None;
     for shard in &state.peer_shards {
         let peers = shard.lock().await;
@@ -4434,17 +4682,17 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
-    let caps_str = capabilities_json_with_tls_and_cap(
-        state.is_tls_enabled(),
-        state.active_udp_port.load(Ordering::Relaxed),
-        state.max_session_kbps,
-    )
-    .to_string();
+    let caps_hdr = state.cached_caps_header();
+    let (write_buf_size, max_write_buf_size) = if is_substream {
+        (64 * 1024, 2 * 1024 * 1024)
+    } else {
+        (16 * 1024, 1024 * 1024)
+    };
     let sid_owned = clean_sid.to_owned();
     let role_owned = role.to_owned();
     let mut resp = ws
-        .write_buffer_size(256 * 1024)
-        .max_write_buffer_size(8 * 1024 * 1024)
+        .write_buffer_size(write_buf_size)
+        .max_write_buffer_size(max_write_buf_size)
         .max_frame_size(8 * 1024 * 1024)
         .max_message_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| {
@@ -4458,7 +4706,7 @@ async fn ws_relay_upgrade(
                 ticket_max_kbps,
             )
         });
-    if let Ok(hv) = HeaderValue::from_str(&caps_str) {
+    if let Some(hv) = caps_hdr {
         resp.headers_mut().insert("x-kuku-relay-caps", hv);
     }
     resp
@@ -4615,11 +4863,21 @@ async fn http_stream_tunnel(
     };
     let mut cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
     let out_cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
-    let stream_meter = state
-        .config
-        .contributed
+    let effective_kbps = if ticket_max_kbps > 0 && state.max_session_kbps > 0 {
+        ticket_max_kbps.min(state.max_session_kbps)
+    } else if ticket_max_kbps > 0 {
+        ticket_max_kbps
+    } else {
+        state.max_session_kbps
+    };
+    let stream_meter = if state.config.contributed.is_some() || effective_kbps > 0 {
+        Some(state.get_or_create_meter(base_sid, max_bytes_grant))
+    } else {
+        None
+    };
+    let shared_lim = stream_meter
         .as_ref()
-        .map(|_| state.get_or_create_meter(base_sid, max_bytes_grant));
+        .and_then(|m| m.shared_rate_limiter(effective_kbps));
     let is_ctrl_sender = role == "controller";
     let st_in = Arc::clone(&state);
     let mut in_stream = req.into_body().into_data_stream();
@@ -4629,7 +4887,6 @@ async fn http_stream_tunnel(
             m.active_pipes.fetch_add(1, Ordering::Relaxed);
             MeterPipeGuard(Arc::clone(m))
         });
-        let mut lim = (ticket_max_kbps > 0).then(|| TokenBucketLimiter::from_kbps(ticket_max_kbps));
         let mut header_verified = false;
         let mut header_probe = Vec::with_capacity(34);
         loop {
@@ -4667,8 +4924,8 @@ async fn http_stream_tunnel(
                     }
                 }
             }
-            if let Some(ref mut l) = lim {
-                let delay = l.consume(chunk.len());
+            if let Some(ref sl) = shared_lim {
+                let delay = sl.consume(chunk.len());
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -5216,10 +5473,9 @@ impl RelayPipeStopReason {
 #[inline]
 fn map_zero_copy_msg(
     m: Message,
-    state: &RelayState,
     meter: Option<&SessionMeterEntry>,
     is_ctrl_to_host: bool,
-) -> ControlFlow<RelayPipeStopReason, (Option<Message>, usize)> {
+) -> ControlFlow<RelayPipeStopReason, (Option<Message>, usize, u64)> {
     match m {
         Message::Close(_) => ControlFlow::Break(RelayPipeStopReason::NormalClose),
         Message::Binary(b) => {
@@ -5233,14 +5489,11 @@ fn map_zero_copy_msg(
             {
                 return ControlFlow::Break(RelayPipeStopReason::QuotaExhausted);
             }
-            state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
-            state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            state.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            let pace_bytes = if len > 1024 { len } else { 0 };
-            ControlFlow::Continue((Some(Message::Binary(b)), pace_bytes))
+            let pace_bytes = if len > 256 { len } else { 0 };
+            ControlFlow::Continue((Some(Message::Binary(b)), pace_bytes, n))
         }
         Message::Text(_) => ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee),
-        Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue((None, 0)),
+        Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue((None, 0, 0)),
     }
 }
 
@@ -5396,6 +5649,7 @@ async fn pump_one_way(
     };
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
+    let mut last_flush_at = Instant::now();
     let mut write_timer = std::pin::pin!(tokio::time::sleep(WRITE_TIMEOUT));
     let mut exit_reason = RelayPipeStopReason::NormalClose;
 
@@ -5422,7 +5676,7 @@ async fn pump_one_way(
             }
             msg = rx.next_msg() => {
                 let Some(first) = msg else { break; };
-                match map_zero_copy_msg(first, &state, meter.as_deref(), is_ctrl_to_host) {
+                match map_zero_copy_msg(first, meter.as_deref(), is_ctrl_to_host) {
                     ControlFlow::Break(reason) => {
                         tx.send_close(reason.into_close_frame()).await;
                         if reason.into_close_frame().is_some() {
@@ -5431,8 +5685,8 @@ async fn pump_one_way(
                         exit_reason = reason;
                         break;
                     }
-                    ControlFlow::Continue((None, _)) => {}
-                    ControlFlow::Continue((Some(first_out), batch_pace_bytes)) => {
+                    ControlFlow::Continue((None, _, _)) => {}
+                    ControlFlow::Continue((Some(first_out), batch_pace_bytes, first_bytes)) => {
                         if batch_pace_bytes > 0 {
                             let delay = if let Some(ref sl) = shared_lim {
                                 sl.consume(batch_pace_bytes)
@@ -5449,6 +5703,7 @@ async fn pump_one_way(
                         let mut should_exit = false;
                         let mut send_close_reason: Option<RelayPipeStopReason> = None;
                         let mut extra_pace_bytes: usize = 0;
+                        let mut batch_total_bytes: u64 = first_bytes;
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed_msg(first_out).await?;
@@ -5466,17 +5721,18 @@ async fn pump_one_way(
                                             break;
                                         }
                                     };
-                                    match map_zero_copy_msg(next_m, &state, meter.as_deref(), is_ctrl_to_host) {
+                                    match map_zero_copy_msg(next_m, meter.as_deref(), is_ctrl_to_host) {
                                         ControlFlow::Break(reason) => {
                                             send_close_reason = Some(reason);
                                             should_exit = true;
                                             break;
                                         }
-                                        ControlFlow::Continue((Some(out_m), extra_pace)) => {
+                                        ControlFlow::Continue((Some(out_m), extra_pace, nb)) => {
                                             extra_pace_bytes = extra_pace_bytes.saturating_add(extra_pace);
+                                            batch_total_bytes = batch_total_bytes.saturating_add(nb);
                                             tx.feed_msg(out_m).await?;
                                         }
-                                        ControlFlow::Continue((None, _)) => {}
+                                        ControlFlow::Continue((None, _, _)) => {}
                                     }
                                 }
                                 tx.flush_batch().await
@@ -5487,9 +5743,21 @@ async fn pump_one_way(
                                 _ = write_timer.as_mut() => false,
                             }
                         };
+                        if batch_total_bytes > 0 {
+                            state
+                                .total_bytes_relayed
+                                .fetch_add(batch_total_bytes, Ordering::Relaxed);
+                            state
+                                .rx_bytes_total
+                                .fetch_add(batch_total_bytes, Ordering::Relaxed);
+                            state
+                                .tx_bytes_total
+                                .fetch_add(batch_total_bytes, Ordering::Relaxed);
+                        }
                         if !batch_ok {
                             break;
                         }
+                        last_flush_at = Instant::now();
                         if let Some(reason) = send_close_reason {
                             tx.send_close(reason.into_close_frame()).await;
                             if reason.into_close_frame().is_some() {
@@ -5516,7 +5784,9 @@ async fn pump_one_way(
                 }
             }
             _ = ping_iv.tick() => {
-                if !tx.send_keepalive_ping().await {
+                if last_flush_at.elapsed() >= Duration::from_secs(20)
+                    && !tx.send_keepalive_ping().await
+                {
                     break;
                 }
             }
@@ -5703,11 +5973,8 @@ async fn bridge_two_peers(
             if let Ok(mut wg) = state.meter_shards[sidx].write() {
                 wg.remove(base_sid);
             }
+            let client = state.http_client.clone();
             tokio::spawn(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(4))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
                 post_contributed_usage_slice(&client, &contrib, &meter, true).await;
             });
         }
@@ -7776,7 +8043,9 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert_eq!(split_substream_sid("sess-1__media_20"), ("sess-1", Some("media_20")));
         assert_eq!(split_substream_sid("sess_1__usb-cam_2"), ("sess_1", Some("usb-cam_2")));
         assert_eq!(split_substream_sid("sess___triple"), ("sess___triple", None));
-        assert_eq!(split_substream_sid("sess__nested__two"), ("sess__nested__two", None));
+        assert_eq!(split_substream_sid("sess__nested__two"), ("sess__nested", Some("two")));
+        assert_eq!(split_substream_sid("room__prod__media"), ("room__prod", Some("media")));
+        assert_eq!(split_substream_sid("room__prod__plg_files"), ("room__prod", Some("plg_files")));
 
         // 2. KRP-HTTP v1 `decode_uplink_frames` forwards `0x10..=0x7F` as binary and skips `0x80..=0xFE` by `len`
         let mut raw_http_frames = Vec::new();
@@ -7790,7 +8059,8 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         push_frame(&mut raw_http_frames, 0x80, 2, b"HOP_BY_HOP_HINT_SKIP_ME");
         push_frame(&mut raw_http_frames, 0xFE, 3, b"VENDOR_ADVISORY_SKIP_ME");
         push_frame(&mut raw_http_frames, 0x7F, 4, b"\x7FEXT_CLIPBOARD_CHUNK");
-        let decoded = http_relay::decode_uplink_frames(&raw_http_frames)
+        let raw_http_bytes = bytes::Bytes::from(raw_http_frames);
+        let decoded = http_relay::decode_uplink_frames(&raw_http_bytes)
             .expect("decode_uplink_frames must not fail with 400 on extension/advisory kinds");
         assert_eq!(decoded.len(), 2);
         match &decoded[0] {
@@ -8787,7 +9057,8 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         http_text.extend_from_slice(&0u64.to_le_bytes());
         http_text.extend_from_slice(&(5u32).to_le_bytes());
         http_text.extend_from_slice(b"hello");
-        assert!(http_relay::decode_uplink_frames(&http_text).is_err());
+        let http_text_bytes = bytes::Bytes::from(http_text);
+        assert!(http_relay::decode_uplink_frames(&http_text_bytes).is_err());
 
         // Orphan substream admission requires primary registration first
         let st = RelayState::try_new(RelayConfig {

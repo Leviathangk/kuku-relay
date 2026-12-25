@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,9 @@ use serde::Deserialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use crate::{
-    JtiConsumeError, RelayEndpoint, RelayState, SESSION_SHARDS, capabilities_json_with_tls,
-    constant_time_eq, extract_peer_ip, extract_request_token, handle_relay_pair, hash_shard,
-    is_valid_session_id, now_epoch_ms, sha256_bytes, split_substream_sid,
-    verify_access_key_guarded, verify_contributed_hmac_ticket,
+    JtiConsumeError, RelayEndpoint, RelayState, SESSION_SHARDS, constant_time_eq, extract_peer_ip,
+    extract_request_token, handle_relay_pair, hash_shard, is_valid_session_id, now_epoch_ms,
+    sha256_bytes, split_substream_sid, verify_access_key_guarded, verify_contributed_hmac_ticket,
 };
 
 pub(crate) const FRAME_HEADER_LEN: usize = 13;
@@ -40,6 +39,7 @@ const MAX_COALESCE_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_POLL_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_REORDER_BATCH_WINDOW: u64 = 64;
 const MAX_REORDER_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INBOUND_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_ROTATE_AFTER: Duration = Duration::from_secs(75);
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const IDLE_TUNNEL_TIMEOUT_MS: u64 = 40_000;
@@ -60,15 +60,16 @@ struct UplinkReorderState {
     pending_bytes: usize,
 }
 
+fn message_byte_len(m: &Message) -> usize {
+    match m {
+        Message::Binary(b) => b.len(),
+        Message::Text(t) => t.len(),
+        _ => 0,
+    }
+}
+
 fn batch_message_bytes(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| match m {
-            Message::Binary(b) => b.len(),
-            Message::Text(t) => t.len(),
-            _ => 0,
-        })
-        .sum()
+    messages.iter().map(message_byte_len).sum()
 }
 
 pub(crate) struct HttpRelayTunnelHub {
@@ -78,6 +79,7 @@ pub(crate) struct HttpRelayTunnelHub {
     down_state: std::sync::Mutex<DownlinkQueueState>,
     down_notify: Notify,
     up_state: std::sync::Mutex<UplinkReorderState>,
+    inbound_buffered_bytes: AtomicUsize,
     inbound_tx: mpsc::UnboundedSender<Message>,
     inbound_rx: AsyncMutex<mpsc::UnboundedReceiver<Message>>,
 }
@@ -104,6 +106,7 @@ impl HttpRelayTunnelHub {
                 pending_batches: BTreeMap::new(),
                 pending_bytes: 0,
             }),
+            inbound_buffered_bytes: AtomicUsize::new(0),
             inbound_tx,
             inbound_rx: AsyncMutex::new(inbound_rx),
         }
@@ -134,14 +137,46 @@ impl HttpRelayTunnelHub {
 
     pub(crate) async fn recv_from_client(&self) -> Option<Message> {
         let mut rx = self.inbound_rx.lock().await;
-        rx.recv().await
+        let msg = rx.recv().await?;
+        let n = message_byte_len(&msg);
+        if n > 0 {
+            self.inbound_buffered_bytes.fetch_sub(n, Ordering::Relaxed);
+        }
+        Some(msg)
     }
 
     pub(crate) fn try_recv_from_client(&self) -> Option<Message> {
         let Ok(mut rx) = self.inbound_rx.try_lock() else {
             return None;
         };
-        rx.try_recv().ok()
+        let msg = rx.try_recv().ok()?;
+        let n = message_byte_len(&msg);
+        if n > 0 {
+            self.inbound_buffered_bytes.fetch_sub(n, Ordering::Relaxed);
+        }
+        Some(msg)
+    }
+
+    fn try_send_inbound(&self, m: Message) -> Result<(), &'static str> {
+        let len = message_byte_len(&m);
+        if len > 0 {
+            let prev = self
+                .inbound_buffered_bytes
+                .fetch_add(len, Ordering::Relaxed);
+            if prev.saturating_add(len) > MAX_INBOUND_BUFFERED_BYTES {
+                self.inbound_buffered_bytes
+                    .fetch_sub(len, Ordering::Relaxed);
+                return Err("inbound buffer limit exceeded");
+            }
+        }
+        if self.inbound_tx.send(m).is_err() {
+            if len > 0 {
+                self.inbound_buffered_bytes
+                    .fetch_sub(len, Ordering::Relaxed);
+            }
+            return Err("relay host disconnected");
+        }
+        Ok(())
     }
 
     pub(crate) fn enqueue_downlink(&self, kind: u8, payload: Bytes) -> Result<(), ()> {
@@ -229,40 +264,52 @@ impl HttpRelayTunnelHub {
     }
 
     fn claim_poll_downlink_chunk(&self, ack_seq: u64, max_bytes: usize) -> (Option<Bytes>, bool) {
-        let Ok(mut g) = self.down_state.lock() else {
-            return (Some(encode_control_frame(KIND_EOF)), true);
+        let (items, total_wire_len, send_eof) = {
+            let Ok(mut g) = self.down_state.lock() else {
+                return (Some(encode_control_frame(KIND_EOF)), true);
+            };
+            let mut cursor = g.poll_cursor_seq.max(ack_seq);
+            let start_idx = match g.frames.front() {
+                Some(&(front_seq, _, _)) => {
+                    if cursor < front_seq {
+                        0
+                    } else {
+                        cursor.saturating_sub(front_seq).saturating_add(1) as usize
+                    }
+                }
+                None => 0,
+            };
+            let mut items: Vec<(u8, u64, Bytes)> = Vec::new();
+            let mut total_wire_len = 0usize;
+            for (seq, kind, payload) in g.frames.iter().skip(start_idx) {
+                let frame_wire_len = FRAME_HEADER_LEN + payload.len();
+                if !items.is_empty() && total_wire_len + frame_wire_len > max_bytes {
+                    break;
+                }
+                items.push((*kind, *seq, payload.clone()));
+                total_wire_len = total_wire_len.saturating_add(frame_wire_len);
+                cursor = *seq;
+                if total_wire_len >= max_bytes {
+                    break;
+                }
+            }
+            g.poll_cursor_seq = cursor;
+            let latest_seq = g.next_seq.saturating_sub(1);
+            let send_eof = g.peer_closed && cursor >= latest_seq;
+            (items, total_wire_len, send_eof)
         };
-        let mut cursor = g.poll_cursor_seq.max(ack_seq);
-        let mut buf = Vec::new();
-        for (seq, kind, payload) in &g.frames {
-            if *seq <= cursor {
-                continue;
-            }
-            let frame_wire_len = FRAME_HEADER_LEN + payload.len();
-            if !buf.is_empty() && buf.len() + frame_wire_len > max_bytes {
-                break;
-            }
-            if buf.is_empty() {
-                buf.reserve(frame_wire_len.min(max_bytes));
-            }
+        if items.is_empty() && !send_eof {
+            return (None, false);
+        }
+        let extra_eof = if send_eof { FRAME_HEADER_LEN } else { 0 };
+        let mut buf = Vec::with_capacity(total_wire_len.saturating_add(extra_eof));
+        for (kind, seq, payload) in &items {
             append_wire_frame(&mut buf, *kind, *seq, payload);
-            cursor = *seq;
-            if buf.len() >= max_bytes {
-                break;
-            }
         }
-        g.poll_cursor_seq = cursor;
-
-        let latest_seq = g.next_seq.saturating_sub(1);
-        if g.peer_closed && cursor >= latest_seq {
+        if send_eof {
             append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
-            return (Some(Bytes::from(buf)), true);
         }
-        if buf.is_empty() {
-            (None, false)
-        } else {
-            (Some(Bytes::from(buf)), false)
-        }
+        (Some(Bytes::from(buf)), send_eof)
     }
 
     pub(crate) fn mark_peer_closed(&self) {
@@ -295,45 +342,55 @@ impl HttpRelayTunnelHub {
         epoch_opt: Option<u64>,
         max_bytes: usize,
     ) -> (Option<Bytes>, bool, bool) {
-        let Ok(g) = self.down_state.lock() else {
-            return (Some(encode_control_frame(KIND_EOF)), true, false);
+        let (items, total_wire_len, send_eof) = {
+            let Ok(g) = self.down_state.lock() else {
+                return (Some(encode_control_frame(KIND_EOF)), true, false);
+            };
+            if let Some(my_ep) = epoch_opt
+                && g.active_stream_epoch != my_ep
+            {
+                return (None, true, true);
+            }
+            let start_idx = match g.frames.front() {
+                Some(&(front_seq, _, _)) => {
+                    if *cursor_seq < front_seq {
+                        0
+                    } else {
+                        cursor_seq.saturating_sub(front_seq).saturating_add(1) as usize
+                    }
+                }
+                None => 0,
+            };
+            let mut items: Vec<(u8, u64, Bytes)> = Vec::new();
+            let mut total_wire_len = 0usize;
+            for (seq, kind, payload) in g.frames.iter().skip(start_idx) {
+                let frame_wire_len = FRAME_HEADER_LEN + payload.len();
+                if !items.is_empty() && total_wire_len + frame_wire_len > max_bytes {
+                    break;
+                }
+                items.push((*kind, *seq, payload.clone()));
+                total_wire_len = total_wire_len.saturating_add(frame_wire_len);
+                *cursor_seq = *seq;
+                if total_wire_len >= max_bytes {
+                    break;
+                }
+            }
+            let latest_seq = g.next_seq.saturating_sub(1);
+            let send_eof = g.peer_closed && *cursor_seq >= latest_seq;
+            (items, total_wire_len, send_eof)
         };
-        if let Some(my_ep) = epoch_opt
-            && g.active_stream_epoch != my_ep
-        {
-            return (None, true, true);
+        if items.is_empty() && !send_eof {
+            return (None, false, false);
         }
-
-        let mut buf = Vec::new();
-        for (seq, kind, payload) in &g.frames {
-            if *seq <= *cursor_seq {
-                continue;
-            }
-            let frame_wire_len = FRAME_HEADER_LEN + payload.len();
-            if !buf.is_empty() && buf.len() + frame_wire_len > max_bytes {
-                break;
-            }
-            if buf.is_empty() {
-                buf.reserve(frame_wire_len.min(max_bytes));
-            }
+        let extra_eof = if send_eof { FRAME_HEADER_LEN } else { 0 };
+        let mut buf = Vec::with_capacity(total_wire_len.saturating_add(extra_eof));
+        for (kind, seq, payload) in &items {
             append_wire_frame(&mut buf, *kind, *seq, payload);
-            *cursor_seq = *seq;
-            if buf.len() >= max_bytes {
-                break;
-            }
         }
-
-        let latest_seq = g.next_seq.saturating_sub(1);
-        if g.peer_closed && *cursor_seq >= latest_seq {
+        if send_eof {
             append_wire_frame(&mut buf, KIND_EOF, 0, &[]);
-            return (Some(Bytes::from(buf)), true, false);
         }
-
-        if buf.is_empty() {
-            (None, false, false)
-        } else {
-            (Some(Bytes::from(buf)), false, false)
-        }
+        (Some(Bytes::from(buf)), send_eof, false)
     }
 
     fn ingest_uplink_batch(
@@ -346,9 +403,7 @@ impl HttpRelayTunnelHub {
         }
         if batch_seq == 0 {
             for m in messages {
-                if self.inbound_tx.send(m).is_err() {
-                    return Err("relay host disconnected");
-                }
+                self.try_send_inbound(m)?;
             }
             return Ok(());
         }
@@ -390,9 +445,7 @@ impl HttpRelayTunnelHub {
         };
 
         for m in ready_to_forward {
-            if self.inbound_tx.send(m).is_err() {
-                return Err("relay host disconnected");
-            }
+            self.try_send_inbound(m)?;
         }
         Ok(())
     }
@@ -411,7 +464,7 @@ fn encode_control_frame(kind: u8) -> Bytes {
     Bytes::from(v)
 }
 
-pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static str> {
+pub(crate) fn decode_uplink_frames(raw: &Bytes) -> Result<Vec<Message>, &'static str> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     while pos < raw.len() {
@@ -432,17 +485,18 @@ pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static 
         if raw.len() - pos < len {
             return Err("truncated KRP-HTTP frame payload");
         }
-        let slice = &raw[pos..pos + len];
-        pos += len;
+        let start = pos;
+        let end = pos + len;
+        pos = end;
         match kind {
             KIND_KEEPALIVE => {}
             KIND_BINARY | 0x10..=0x7F => {
-                if crate::is_forbidden_non_full_krp_frame(slice) {
+                if crate::is_forbidden_non_full_krp_frame(&raw[start..end]) {
                     return Err(
                         "e2ee_full_required_on_relay: weak or unencrypted KRP frame forbidden on relay",
                     );
                 }
-                out.push(Message::Binary(Bytes::copy_from_slice(slice)));
+                out.push(Message::Binary(raw.slice(start..end)));
             }
             KIND_TEXT => {
                 return Err(
@@ -523,8 +577,11 @@ async fn get_or_attach_http_tunnel(
 
     // Fast path: active HTTP tunnel hub already authenticated for `(clean_sid, role)`.
     {
-        let tunnels = state.http_tunnel_shards[h_sidx].lock().await;
-        if let Some(existing) = tunnels.get(&map_key) {
+        let existing_opt = state.http_tunnel_shards[h_sidx]
+            .read()
+            .ok()
+            .and_then(|tunnels| tunnels.get(&map_key).cloned());
+        if let Some(existing) = existing_opt {
             if !existing.verify_token(provided) {
                 let (observed_ip, _) = extract_peer_ip(state.trust_proxy, headers, peer_addr);
                 state.record_ip_auth_failure(&observed_ip).await;
@@ -537,7 +594,7 @@ async fn get_or_attach_http_tunnel(
                 return Err(boxed_json_err(StatusCode::GONE, "relay session closed"));
             }
             existing.touch_client_activity();
-            return Ok(Arc::clone(existing));
+            return Ok(existing);
         }
     }
 
@@ -585,15 +642,17 @@ async fn get_or_attach_http_tunnel(
                     match state.try_consume_jti(jti_key, exp, now).await {
                         Ok(()) => {}
                         Err(JtiConsumeError::ReplayBlocked) => {
-                            let tunnels = state.http_tunnel_shards[h_sidx].lock().await;
-                            if let Some(existing) = tunnels.get(&map_key)
+                            let existing_opt = state.http_tunnel_shards[h_sidx]
+                                .read()
+                                .ok()
+                                .and_then(|tunnels| tunnels.get(&map_key).cloned());
+                            if let Some(existing) = existing_opt
                                 && existing.verify_token(provided)
                                 && !existing.is_closed()
                             {
                                 existing.touch_client_activity();
-                                return Ok(Arc::clone(existing));
+                                return Ok(existing);
                             }
-                            drop(tunnels);
                             state.record_ip_auth_failure(&observed_ip).await;
                             return Err(boxed_json_err(
                                 StatusCode::UNAUTHORIZED,
@@ -644,21 +703,24 @@ async fn get_or_attach_http_tunnel(
         ));
     }
 
-    let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
-    if let Some(existing) = tunnels.get(&map_key) {
-        if !existing.verify_token(provided) {
-            return Err(boxed_json_err(
-                StatusCode::UNAUTHORIZED,
-                "invalid relay session or role token",
-            ));
+    let hub = {
+        let mut tunnels = state.http_tunnel_shards[h_sidx]
+            .write()
+            .map_err(|_| boxed_json_err(StatusCode::INTERNAL_SERVER_ERROR, "tunnel lock poisoned"))?;
+        if let Some(existing) = tunnels.get(&map_key) {
+            if !existing.verify_token(provided) {
+                return Err(boxed_json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid relay session or role token",
+                ));
+            }
+            existing.touch_client_activity();
+            return Ok(Arc::clone(existing));
         }
-        existing.touch_client_activity();
-        return Ok(Arc::clone(existing));
-    }
-
-    let hub = Arc::new(HttpRelayTunnelHub::new(provided));
-    tunnels.insert(map_key.clone(), Arc::clone(&hub));
-    drop(tunnels);
+        let hub = Arc::new(HttpRelayTunnelHub::new(provided));
+        tunnels.insert(map_key.clone(), Arc::clone(&hub));
+        hub
+    };
 
     let state_pump = Arc::clone(state);
     let sid_pump = clean_sid.to_owned();
@@ -693,21 +755,15 @@ async fn get_or_attach_http_tunnel(
                 break;
             }
         }
-        state_idle.http_tunnel_shards[h_sidx]
-            .lock()
-            .await
-            .remove(&map_key);
+        if let Ok(mut wg) = state_idle.http_tunnel_shards[h_sidx].write() {
+            wg.remove(&map_key);
+        }
     });
 
     Ok(hub)
 }
 
 fn apply_unbuffered_binary_headers(state: &RelayState, resp: &mut Response) {
-    let caps_str = capabilities_json_with_tls(
-        state.is_tls_enabled(),
-        state.active_udp_port.load(Ordering::Relaxed),
-    )
-    .to_string();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -725,7 +781,7 @@ fn apply_unbuffered_binary_headers(state: &RelayState, resp: &mut Response) {
         header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
-    if let Ok(hv) = HeaderValue::from_str(&caps_str) {
+    if let Some(hv) = state.cached_caps_header() {
         h.insert("x-kuku-relay-caps", hv);
     }
 }
@@ -907,7 +963,9 @@ async fn api_http_relay_uplink(
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
     };
     if let Err(e) = hub.ingest_uplink_batch(q.seq, messages) {
-        let code = if e.contains("buffer limit") {
+        let code = if e.contains("inbound buffer limit") {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if e.contains("buffer limit") {
             StatusCode::PAYLOAD_TOO_LARGE
         } else {
             StatusCode::GONE
@@ -928,7 +986,9 @@ async fn api_http_relay_close(
     let map_key = tunnel_map_key(clean_sid, q.role.trim());
     let h_sidx = hash_shard(&map_key, SESSION_SHARDS);
     let removed = {
-        let mut tunnels = state.http_tunnel_shards[h_sidx].lock().await;
+        let Ok(mut tunnels) = state.http_tunnel_shards[h_sidx].write() else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "tunnel lock poisoned");
+        };
         if let Some(existing) = tunnels.get(&map_key) {
             if !existing.verify_token(provided) {
                 return json_err(
@@ -955,8 +1015,9 @@ pub(crate) async fn reap_http_tunnels_for_keys(state: &RelayState, keys: &[Strin
         for role in ["controller", "host"] {
             let mk = tunnel_map_key(sid, role);
             let sidx = hash_shard(&mk, SESSION_SHARDS);
-            let mut g = state.http_tunnel_shards[sidx].lock().await;
-            if let Some(hub) = g.remove(&mk) {
+            if let Ok(mut g) = state.http_tunnel_shards[sidx].write()
+                && let Some(hub) = g.remove(&mk)
+            {
                 to_close.push(hub);
             }
         }

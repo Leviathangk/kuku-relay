@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 use kuku_relay::{
     ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, StartupUpdateAction,
-    bind_random_high_port_sync, bind_tuned_addr_str_sync, bind_tuned_udp_socket,
+    bind_random_high_port_sync, bind_tuned_addr_str_sync,
     build_relay_quick_import_code, build_router, detect_primary_local_ip, enroll_contributed_node,
     evaluate_startup_pending_update, generate_access_key, generate_ed25519_keypair,
     load_contributed_credentials, relay_build_version, save_contributed_credentials,
-    serve_dual_mode_listener, spawn_contributed_cloud_workers, spawn_udp_relay,
+    serve_dual_mode_listener, spawn_contributed_cloud_workers, spawn_udp_relay_workers,
     validate_access_key,
 };
 
@@ -901,9 +901,11 @@ async fn main() {
     }
 
     let (udp_stop_tx, udp_stop_rx) = tokio::sync::watch::channel(false);
-    let udp_handle = bind_tuned_udp_socket(local_addr)
-        .ok()
-        .map(|udp| spawn_udp_relay(udp, std::sync::Arc::clone(&state), udp_stop_rx));
+    let udp_handles = spawn_udp_relay_workers(
+        local_addr,
+        std::sync::Arc::clone(&state),
+        udp_stop_rx,
+    );
     let app = build_router(std::sync::Arc::clone(&state));
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .expect("failed to convert std listener to tokio listener");
@@ -953,7 +955,7 @@ async fn main() {
     })
     .await
     .expect("kuku-relay server error");
-    if let Some(uh) = udp_handle {
+    for uh in udp_handles {
         uh.abort();
     }
     if let Some(th) = tls_watcher_handle {
