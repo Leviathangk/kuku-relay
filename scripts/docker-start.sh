@@ -18,9 +18,12 @@ KEEP_DATA=0
 PURGE_IMAGE=0
 CLI_SELF_HOSTED=0
 CLI_NO_AUTO_UPDATE=0
+CLI_PROXY_TLS=0
+CLI_TRUST_PROXY=0
 CLI_PORT=""
 CLI_PUBLIC_PORT=""
 CLI_PUBLIC_IP=""
+CLI_PUBLIC_URL=""
 CLI_KEY=""
 CLI_ENROLL_TOKEN=""
 CLI_CLOUD_URL=""
@@ -31,6 +34,9 @@ while [[ $# -gt 0 ]]; do
     --port|-p) CLI_PORT="${2:-}"; shift 2 ;;
     --public-port) CLI_PUBLIC_PORT="${2:-}"; shift 2 ;;
     --public-ip) CLI_PUBLIC_IP="${2:-}"; shift 2 ;;
+    --public-url) CLI_PUBLIC_URL="${2:-}"; shift 2 ;;
+    --proxy-tls) CLI_PROXY_TLS=1; shift ;;
+    --trust-proxy) CLI_TRUST_PROXY=1; shift ;;
     --key|--access-key|-k) CLI_KEY="${2:-}"; shift 2 ;;
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
@@ -48,8 +54,11 @@ Usage: docker-start.sh [OPTIONS]
 
 Options:
   --port, -p <PORT>          Host/container TCP+UDP listen port
-  --public-port <EXT_PORT>   External NAT mapped port shown in Server URL (defaults to --port)
+  --public-port <EXT_PORT>   External NAT/proxy port shown in Server URL (defaults to 443 with --proxy-tls, else --port)
   --public-ip <HOST>         Explicit public IP or domain name shown in Server URL
+  --public-url <URL>         Public wss:// or https:// URL behind reverse proxy (omits :17690 in logs & Import Code)
+  --proxy-tls                TLS is terminated by Traefik/Nginx/Caddy reverse proxy (defaults external port to 443)
+  --trust-proxy              Honor X-Forwarded-For / X-Real-IP from reverse proxies
   --self-hosted              Run/switch strictly into Private Self-Hosted Mode (clears contributed state)
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
@@ -169,6 +178,73 @@ validate_public_ip() {
     echo "ERROR: Invalid public IP/host '${val}'." >&2
     exit 1
   fi
+}
+
+is_truthy() {
+  local raw
+  raw="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$raw" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_public_url() {
+  local val="$1"
+  reject_newlines "$val" "public URL"
+  local lower
+  lower="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    wss://*|https://*|ws://*|http://*) ;;
+    *)
+      echo "ERROR: Invalid public URL '${val}' (must start with wss://, https://, ws://, or http://)." >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$val" =~ [[:space:]] ]]; then
+    echo "ERROR: Invalid public URL '${val}' (whitespace is not allowed)." >&2
+    exit 1
+  fi
+  local rest="${val#*://}"
+  local authority="${rest%%[/?#]*}"
+  if [[ -z "$authority" ]]; then
+    echo "ERROR: Invalid public URL '${val}' (missing host)." >&2
+    exit 1
+  fi
+}
+
+resolve_public_url_endpoints() {
+  local raw="$1"
+  while [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+  local lower
+  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  local is_tls=0 prefix_len=0
+  case "$lower" in
+    wss://*) is_tls=1; prefix_len=6 ;;
+    https://*) is_tls=1; prefix_len=8 ;;
+    ws://*) is_tls=0; prefix_len=5 ;;
+    http://*) is_tls=0; prefix_len=7 ;;
+  esac
+  local rest="${raw:${prefix_len}}"
+  local authority="${rest%%[/?#]*}"
+  local suffix="${rest:${#authority}}"
+  local default_port=80 ws_scheme="ws" http_scheme="http"
+  if [[ "$is_tls" -eq 1 ]]; then
+    default_port=443
+    ws_scheme="wss"
+    http_scheme="https"
+  fi
+  local norm_authority="$authority"
+  if [[ "$norm_authority" == *":${default_port}" ]]; then
+    local candidate="${norm_authority%:${default_port}}"
+    if [[ "$candidate" == \[*\] || "$candidate" != *:* ]]; then
+      norm_authority="$candidate"
+    fi
+  fi
+  WS_URL="${ws_scheme}://${norm_authority}${suffix}"
+  HEALTH_URL="${http_scheme}://${norm_authority}/healthz"
 }
 
 validate_access_key() {
@@ -365,7 +441,11 @@ RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
 USER kuku
 ENV RELAY_HOST=0.0.0.0 \
     RELAY_PORT=17690 \
+    RELAY_PUBLIC_PORT= \
     RELAY_PUBLIC_IP= \
+    RELAY_PUBLIC_URL= \
+    RELAY_PROXY_TLS= \
+    RELAY_TRUST_PROXY= \
     RELAY_MODE= \
     RELAY_AUTO_UPDATE= \
     KUKU_RELAY_KEY= \
@@ -444,11 +524,36 @@ fi
 PORT="${CLI_PORT:-${RELAY_PORT:-$(pick_random_high_port)}}"
 validate_port "$PORT" "listen port"
 
-PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-$PORT}}"
-validate_port "$PUBLIC_PORT" "public port"
+RAW_PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-}}"
+if [[ "$RAW_PUBLIC_PORT" == "0" ]]; then
+  RAW_PUBLIC_PORT=""
+fi
+if [[ -n "$RAW_PUBLIC_PORT" ]]; then
+  validate_port "$RAW_PUBLIC_PORT" "public port"
+fi
 
-PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-$(detect_default_ip)}}"
-validate_public_ip "$PUBLIC_IP"
+PUBLIC_URL="${CLI_PUBLIC_URL:-${RELAY_PUBLIC_URL:-}}"
+if [[ -n "$PUBLIC_URL" ]]; then
+  validate_public_url "$PUBLIC_URL"
+fi
+
+PROXY_TLS=0
+if [[ "$CLI_PROXY_TLS" -eq 1 ]] || is_truthy "${RELAY_PROXY_TLS:-}"; then
+  PROXY_TLS=1
+fi
+
+TRUST_PROXY=0
+if [[ "$CLI_TRUST_PROXY" -eq 1 ]] || is_truthy "${RELAY_TRUST_PROXY:-}"; then
+  TRUST_PROXY=1
+fi
+
+PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-}}"
+if [[ -z "$PUBLIC_IP" && -z "$PUBLIC_URL" ]]; then
+  PUBLIC_IP="$(detect_default_ip)"
+fi
+if [[ -n "$PUBLIC_IP" ]]; then
+  validate_public_ip "$PUBLIC_IP"
+fi
 
 CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-https://control-remote.kukuvm.com}}}"
 CLOUD_URL="${CLOUD_URL%/}"
@@ -468,9 +573,22 @@ DOCKER_ARGS=(
   -p "${PORT}:${PORT}/udp"
   -e RELAY_HOST=0.0.0.0
   -e RELAY_PORT="$PORT"
-  -e RELAY_PUBLIC_PORT="$PUBLIC_PORT"
-  -e RELAY_PUBLIC_IP="$PUBLIC_IP"
 )
+if [[ -n "$RAW_PUBLIC_PORT" ]]; then
+  DOCKER_ARGS+=(-e RELAY_PUBLIC_PORT="$RAW_PUBLIC_PORT")
+fi
+if [[ -n "$PUBLIC_IP" ]]; then
+  DOCKER_ARGS+=(-e RELAY_PUBLIC_IP="$PUBLIC_IP")
+fi
+if [[ -n "$PUBLIC_URL" ]]; then
+  DOCKER_ARGS+=(-e RELAY_PUBLIC_URL="$PUBLIC_URL")
+fi
+if [[ "$PROXY_TLS" -eq 1 ]]; then
+  DOCKER_ARGS+=(-e RELAY_PROXY_TLS=true)
+fi
+if [[ "$TRUST_PROXY" -eq 1 ]]; then
+  DOCKER_ARGS+=(-e RELAY_TRUST_PROXY=true)
+fi
 
 if [[ "$TARGET_MODE" == "contributed" ]]; then
   validate_cloud_url "$CLOUD_URL"
@@ -526,14 +644,49 @@ docker logs "$CONTAINER_NAME"
 echo "  Container       : ${CONTAINER_NAME}"
 echo "  Mode            : ${TARGET_MODE}"
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
-  WS_SCHEME="ws"
-  if [[ -n "${HOST_TLS_CERT_DIR:-}" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
-    WS_SCHEME="wss"
+  WS_URL=""
+  HEALTH_URL=""
+  REVERSE_PROXY_MODE=0
+  if [[ -n "$PUBLIC_URL" ]]; then
+    REVERSE_PROXY_MODE=1
+    resolve_public_url_endpoints "$PUBLIC_URL"
+  else
+    WS_SCHEME="ws"
+    HTTP_SCHEME="http"
+    DEFAULT_PORT=80
+    if [[ "$PROXY_TLS" -eq 1 ]] || [[ -n "${HOST_TLS_CERT_DIR:-}" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+      WS_SCHEME="wss"
+      HTTP_SCHEME="https"
+      DEFAULT_PORT=443
+    fi
+    if [[ -n "$RAW_PUBLIC_PORT" ]]; then
+      EFFECTIVE_PUBLIC_PORT="$RAW_PUBLIC_PORT"
+    elif [[ "$PROXY_TLS" -eq 1 ]]; then
+      EFFECTIVE_PUBLIC_PORT="443"
+    else
+      EFFECTIVE_PUBLIC_PORT="$PORT"
+    fi
+    if [[ "$PROXY_TLS" -eq 1 ]]; then
+      REVERSE_PROXY_MODE=1
+    fi
+    if [[ "$EFFECTIVE_PUBLIC_PORT" == "$DEFAULT_PORT" ]]; then
+      URL_AUTHORITY="${PUBLIC_IP}"
+    else
+      URL_AUTHORITY="${PUBLIC_IP}:${EFFECTIVE_PUBLIC_PORT}"
+    fi
+    WS_URL="${WS_SCHEME}://${URL_AUTHORITY}"
+    HEALTH_URL="${HTTP_SCHEME}://${URL_AUTHORITY}/healthz"
   fi
-  WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
   PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
   IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
-  echo "  WS URL          : ${WS_URL}"
+  if [[ "$REVERSE_PROXY_MODE" -eq 1 ]]; then
+    echo "  Public WS URL   : ${WS_URL}"
+    echo "  Health Check    : ${HEALTH_URL}"
+    echo "  Internal Listen / UDP STUN: 0.0.0.0:${PORT}"
+  else
+    echo "  WS URL          : ${WS_URL}"
+    echo "  Health Check    : ${HEALTH_URL}"
+  fi
   echo "  Access Key      : ${ACCESS_KEY}"
   echo "  Import Code     : ${IMPORT_CODE}"
   echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
