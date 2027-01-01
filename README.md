@@ -1,12 +1,25 @@
-# KuKu Relay (`kuku-relay`)
+<div align="center">
+  <a href="https://github.com/kukuvm/kuku-remote">
+    <img src="./assets/logo.svg" width="84" height="84" alt="KuKu Relay Logo" />
+  </a>
 
-[![CI & Release](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-relay)](https://github.com/kukuvm/kuku-relay/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+  <h1>KuKu Relay</h1>
 
-**English** | [简体中文](./README.zh-CN.md)
+  <p>
+    <strong>Open-Source · Zero-Knowledge Dual-Channel Relay &amp; Built-in STUN Server for <a href="https://github.com/kukuvm/kuku-remote">KuKu Remote</a> &amp; <a href="https://kukuvm.com">KuKuVM</a></strong>
+  </p>
 
-Open-source, high-concurrency dual-channel relay and peer discovery server for **KuKu Remote** and **KuKuVM**.
+  <p>
+    <a href="https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml"><img src="https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg" alt="CI &amp; Release" /></a>
+    <a href="https://github.com/kukuvm/kuku-relay/releases/latest"><img src="https://img.shields.io/github/v/release/kukuvm/kuku-relay?color=6366f1&amp;label=release" alt="GitHub Release" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9.svg" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/rust-forbid(unsafe__code)-f97316.svg?logo=rust&amp;logoColor=white" alt="100% Safe Rust" />
+  </p>
+
+  <p>
+    <sub><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></sub>
+  </p>
+</div>
 
 All release binaries and container images in [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest) are built directly from this public repository via [GitHub Actions](./.github/workflows/ci-release.yml) with published `.sha256` checksums.
 

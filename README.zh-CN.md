@@ -1,12 +1,25 @@
-# KuKu Relay 自部署节点 (`kuku-relay`)
+<div align="center">
+  <a href="https://github.com/kukuvm/kuku-remote">
+    <img src="./assets/logo.svg" width="84" height="84" alt="KuKu Relay Logo" />
+  </a>
 
-[![CI & Release](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-relay)](https://github.com/kukuvm/kuku-relay/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+  <h1>KuKu Relay 自建中继节点</h1>
 
-[English](./README.md) | **简体中文**
+  <p>
+    <strong>开源 · 零知识双通道高并发中继与内置 STUN 打洞服务端（面向 <a href="https://github.com/kukuvm/kuku-remote">KuKu 远程</a> 与 <a href="https://kukuvm.com">KuKuVM</a>）</strong>
+  </p>
 
-面向 **KuKu 远程（KuKu Remote）** 与 **KuKu 模拟器（KuKuVM）** 的开源高并发双通道自建中继与节点发现服务端。
+  <p>
+    <a href="https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml"><img src="https://github.com/kukuvm/kuku-relay/actions/workflows/ci-release.yml/badge.svg" alt="CI &amp; Release" /></a>
+    <a href="https://github.com/kukuvm/kuku-relay/releases/latest"><img src="https://img.shields.io/github/v/release/kukuvm/kuku-relay?color=6366f1&amp;label=release" alt="GitHub Release" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9.svg" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/rust-forbid(unsafe__code)-f97316.svg?logo=rust&amp;logoColor=white" alt="100% Safe Rust" />
+  </p>
+
+  <p>
+    <sub><a href="./README.md">English</a> · <strong>简体中文</strong></sub>
+  </p>
+</div>
 
 所有预编译安装包与容器镜像均由本公开仓库通过 [GitHub Actions](./.github/workflows/ci-release.yml) 从源码透明构建并发布至 [GitHub Releases](https://github.com/kukuvm/kuku-relay/releases/latest)，随包附带 `.sha256` 校验文件，全流程公开可审计。
 
